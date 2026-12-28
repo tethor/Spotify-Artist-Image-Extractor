@@ -1,5 +1,5 @@
 # Pocapay Spotify Extractor — single Blood binary, no Node/Chrome.
-FROM debian:bookworm-slim AS build
+FROM ubuntu:24.04 AS build
 
 ARG BLOOD_VERSION=0.0.23
 
@@ -28,7 +28,7 @@ COPY *.blood ./
 COPY public ./public
 RUN blood build pocapay_spotify.main.main -o /app/pocapay-spotify
 
-FROM debian:bookworm-slim
+FROM ubuntu:24.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
