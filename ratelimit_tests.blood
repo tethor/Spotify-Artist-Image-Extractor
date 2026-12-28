@@ -1,0 +1,58 @@
+/// Deterministic tests for the fixed-window rate limiter (injected time).
+namespace pocapay_spotify.ratelimit_tests
+
+fn limited_after(dec: pocapay_spotify.ratelimit.RateDecision, want: u64) -> bool {
+    match dec {
+        .Limited { retry_after_s } => retry_after_s == want,
+        .Allowed => false,
+    }
+}
+
+test "per-key limit allows 30 and rejects the 31st with retry-after" {
+    let r = pocapay_spotify.ratelimit.FixedWindow { per_ip_limit: 30u64, global_limit: 180u64, window_ms: 60_000u64 }
+    for i in 0..30u64 {
+        assert pocapay_spotify.ratelimit.allow(mut r, "1.2.3.4", 0u64) is .Allowed
+    }
+    assert limited_after(pocapay_spotify.ratelimit.allow(mut r, "1.2.3.4", 0u64), 60u64)
+    assert r.global_count == 30u64
+}
+
+test "retry-after rounds up and another key keeps its own quota" {
+    let r = pocapay_spotify.ratelimit.FixedWindow { per_ip_limit: 2u64, global_limit: 100u64, window_ms: 60_000u64 }
+    assert pocapay_spotify.ratelimit.allow(mut r, "a", 0u64) is .Allowed
+    assert pocapay_spotify.ratelimit.allow(mut r, "a", 0u64) is .Allowed
+    assert pocapay_spotify.ratelimit.allow(mut r, "b", 0u64) is .Allowed
+    assert limited_after(pocapay_spotify.ratelimit.allow(mut r, "a", 15_500u64), 45u64)
+    assert pocapay_spotify.ratelimit.allow(mut r, "a", 60_000u64) is .Allowed
+    assert pocapay_spotify.ratelimit.allow(mut r, "b", 60_000u64) is .Allowed
+    assert pocapay_spotify.ratelimit.allow(mut r, "b", 60_000u64) is .Allowed
+}
+
+test "global limit counts only requests passing the per-key check" {
+    let r = pocapay_spotify.ratelimit.FixedWindow { per_ip_limit: 1u64, global_limit: 2u64, window_ms: 60_000u64 }
+    assert pocapay_spotify.ratelimit.allow(mut r, "a", 100u64) is .Allowed
+    assert limited_after(pocapay_spotify.ratelimit.allow(mut r, "a", 100u64), 60u64)
+    assert r.global_count == 1u64
+    assert pocapay_spotify.ratelimit.allow(mut r, "b", 100u64) is .Allowed
+    assert r.global_count == 2u64
+    assert limited_after(pocapay_spotify.ratelimit.allow(mut r, "c", 100u64), 60u64)
+}
+
+test "separate windows reset both key and global counters" {
+    let r = pocapay_spotify.ratelimit.FixedWindow { per_ip_limit: 2u64, global_limit: 2u64, window_ms: 60_000u64 }
+    assert pocapay_spotify.ratelimit.allow(mut r, "a", 0u64) is .Allowed
+    assert pocapay_spotify.ratelimit.allow(mut r, "a", 0u64) is .Allowed
+    assert limited_after(pocapay_spotify.ratelimit.allow(mut r, "a", 59_999u64), 1u64)
+    assert pocapay_spotify.ratelimit.allow(mut r, "a", 60_000u64) is .Allowed
+    assert r.global_count == 1u64
+}
+
+test "entry table never exceeds MAX_ENTRIES" {
+    let r = pocapay_spotify.ratelimit.FixedWindow { per_ip_limit: 10_000u64, global_limit: 100_000u64, window_ms: 60_000u64 }
+    for i in 0..5000u64 {
+        let key = "ip-${i}"
+        let _ = pocapay_spotify.ratelimit.allow(mut r, key, 1000u64)
+        assert r.entries.len() <= pocapay_spotify.ratelimit.MAX_ENTRIES
+    }
+    assert r.entries.len() <= pocapay_spotify.ratelimit.MAX_ENTRIES
+}

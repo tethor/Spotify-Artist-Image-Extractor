@@ -1,40 +1,46 @@
-# Spotify Artist Image Extractor — Dockerfile
-# Express + Puppeteer (headless Chrome)
+# Pocapay Spotify Extractor — single Blood binary, no Node/Chrome.
+FROM debian:bookworm-slim AS build
 
-FROM node:22-slim
+ARG BLOOD_VERSION=0.0.23
 
-# Chromium dependencies for @sparticuz/chromium
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    fonts-liberation \
-    libasound2 \
-    libatk-bridge2.0-0 \
-    libatk1.0-0 \
-    libcups2 \
-    libdbus-1-3 \
-    libdrm2 \
-    libgbm1 \
-    libgtk-3-0 \
-    libnspr4 \
-    libnss3 \
-    libx11-xcb1 \
-    libxcomposite1 \
-    libxdamage1 \
-    libxfixes3 \
-    libxrandr2 \
-    libxshmfence1 \
-    xdg-utils \
+    curl \
+    git \
+    clang \
+    lld \
+    binutils \
+    libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh \
+    | sh -s -- --root /opt/blood --version "${BLOOD_VERSION}"
+
+ENV PATH="/opt/blood/bin:${PATH}"
+ENV BLOOD_CC="clang"
+
+WORKDIR /app
+
+COPY package.blood package.lock ./
+RUN blood pkg fetch
+
+COPY *.blood ./
+COPY public ./public
+RUN blood build pocapay_spotify.main.main -o /app/pocapay-spotify
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-COPY package.json package-lock.json* ./
-RUN npm ci --omit=dev --no-audit --no-fund
+COPY --from=build /app/pocapay-spotify /app/pocapay-spotify
+COPY --from=build /app/public /app/public
 
-COPY . .
-
-ENV NODE_ENV=production
+ENV PORT=3000
+ENV PUBLIC_DIR=/app/public
 
 EXPOSE 3000
 
-CMD ["node", "server.js"]
+CMD ["/app/pocapay-spotify"]

@@ -1,0 +1,51 @@
+/// Boundary entrypoint: reads PORT/PUBLIC_DIR, validates the static root and serves the
+/// application with signal-driven graceful shutdown.
+namespace pocapay_spotify.main
+
+fn env_trimmed(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let t = std.text.trim(v).clone()
+            if t.len() > 0u64 { t } else { fallback.clone() }
+        }
+        .None => fallback.clone(),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let port_raw = env_trimmed("PORT", "3000")
+    let port_num = std.text.parse_u64(port_raw) catch { _ => {
+        std.sys.Stdio.eprintln("Invalid PORT: ${port_raw}")
+        return 1u8
+    } }
+    if port_num < 1u64 || port_num > 65535u64 {
+        std.sys.Stdio.eprintln("Invalid PORT: ${port_raw}")
+        return 1u8
+    }
+    let port = port_num.to_u16()
+    let public_dir = env_trimmed("PUBLIC_DIR", "public")
+    let index_path = std.path.join(public_dir.clone(), "index.html")
+    let has_index = std.sys.Fs.exists(index_path.clone()) catch { _ => false }
+    if !has_index {
+        std.sys.Stdio.eprintln("Missing static index: ${index_path}")
+        return 1u8
+    }
+    provide { http.Client.Host, pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: public_dir.clone() }) } {
+        let listener = http.listen_on(http.ANY_ADDR, port) catch { _ => {
+            std.sys.Stdio.eprintln("Could not listen on 0.0.0.0:${port}")
+            return 1u8
+        } }
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => {
+            std.sys.Stdio.eprintln("Could not open signal watcher")
+            return 1u8
+        } }
+        defer { signals.close() ?? () }
+        std.sys.Stdio.eprintln("Pocapay Spotify listening on 0.0.0.0:${port} (public: ${public_dir})")
+        http.serve_on_signals(listener, signals, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue }) catch { _ => {
+            std.sys.Stdio.eprintln("Server stopped with an error")
+            return 1u8
+        } }
+    }
+    0u8
+}

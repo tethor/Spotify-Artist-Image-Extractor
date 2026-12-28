@@ -1,0 +1,274 @@
+/// Public HTTP surface of the Spotify extractor: JSON API, image download proxy and static
+/// frontend, served with `pkg/http` over a manual `http.App` layer.
+namespace pocapay_spotify.api
+
+pub struct AppConfig {
+    pub public_dir: str
+}
+
+@derive(std.Json)
+struct ExtractRequest {
+    @std.Json(rename: "spotifyUrl") pub spotify_url: str = ""
+    @std.Json(rename: "imageType") pub image_type: str = ""
+}
+
+@derive(std.Json)
+struct ImageJson {
+    pub url: str
+    pub width: u64
+    pub height: u64
+}
+
+@derive(std.Json)
+struct ExtractResponse {
+    @std.Json(rename: "artistName") pub artist_name: str
+    @std.Json(rename: "artistId") pub artist_id: str
+    @std.Json(rename: "selectedImage") pub selected_image: ImageJson
+    @std.Json(rename: "allImages") pub all_images: Vec<ImageJson>
+    pub method: str
+    pub followers: u64
+    @std.Json(rename: "monthlyListeners") pub monthly_listeners: u64
+    @std.Json(rename: "downloadUrl") pub download_url: str
+}
+
+@derive(std.Json)
+struct ErrorBody {
+    pub error: str
+}
+
+fn error_json(status: u16, message: str) -> http.Response {
+    http.Response.json(status, ErrorBody { error: message.clone() }).with_header("X-Content-Type-Options", "nosniff")
+}
+
+fn clean_query_value(raw: str) -> str {
+    let out = "".clone()
+    std.enc.push_percent_decode_form_lossy(mut out, raw)
+    std.text.trim(out).clone()
+}
+
+fn query_param(query: str, key: str) -> Option<str> {
+    let pairs = std.text.split(query, "&")
+    for i in 0..pairs.len() {
+        let pair = pairs[i].clone()
+        if pair.len() == 0u64 { continue }
+        let eq = std.text.find(pair, "=") catch { _ => pair.len() }
+        let raw_k = pair[0u64..eq].clone()
+        let raw_v = if eq < pair.len() { pair[eq + 1u64..].clone() } else { "".clone() }
+        if clean_query_value(raw_k) == key {
+            return .Some(clean_query_value(raw_v))
+        }
+    }
+    .None
+}
+
+fn client_key(req: http.Request) -> str {
+    match req.header("CF-Connecting-IP") {
+        .Some(v) => {
+            let k = std.text.trim(v).clone()
+            if k.len() > 0u64 { return k }
+        }
+        .None => (),
+    }
+    match req.header("X-Forwarded-For") {
+        .Some(v) => {
+            let first = {
+                let comma = std.text.find(v, ",") catch { _ => v.len() }
+                std.text.trim(v[0u64..comma]).clone()
+            }
+            if first.len() > 0u64 { return first }
+        }
+        .None => (),
+    }
+    "local".clone()
+}
+
+fn check_rate(limiter: std.sync.Shared<std.sync.Mutex<pocapay_spotify.ratelimit.FixedWindow>>, key: str) -> pocapay_spotify.ratelimit.RateDecision {
+    let now_ms = std.perf.now_ns() / 1_000_000u64
+    let decision = pocapay_spotify.ratelimit.RateDecision.Allowed
+    std.sync.Shared.with_mutex<pocapay_spotify.ratelimit.FixedWindow, ()>(limiter, |mut window: pocapay_spotify.ratelimit.FixedWindow| {
+        decision = pocapay_spotify.ratelimit.allow(mut window, key, now_ms)
+    })
+    decision
+}
+
+fn rate_limited_response(decision: pocapay_spotify.ratelimit.RateDecision) -> http.Response {
+    match decision {
+        .Allowed => error_json(500, "Unexpected rate state"),
+        .Limited { retry_after_s } => error_json(429, "Too many requests").with_header("Retry-After", "${retry_after_s}"),
+    }
+}
+
+fn parse_query_u64(query: str, key: str) -> Option<u64> {
+    let raw = query_param(query, key) ?? return .None
+    let n = std.text.parse_u64(raw) catch { _ => return .None }
+    if n < 1u64 || n > 20_000u64 { return .None }
+    .Some(n)
+}
+
+fn host_allowed(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host)
+    h == "i.scdn.co" || h == "i2o.scdn.co" || h == "mosaic.scdn.co"
+        || h.ends_with(".scdn.co") || h.ends_with(".spotifycdn.com")
+}
+
+fn image_kind(content_type: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(content_type)
+    let semi = std.text.find(lower, ";") catch { _ => lower.len() }
+    let ct = std.text.trim(lower[0u64..semi]).clone()
+    if ct == "image/jpeg" { .Some("jpg") }
+    else if ct == "image/png" { .Some("png") }
+    else if ct == "image/webp" { .Some("webp") }
+    else { .None }
+}
+
+pub fn sanitize_ascii(name: str) -> str {
+    let out = "".clone()
+    let trimmed = std.text.trim(name)
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if is_ascii_alnum(b) { out.push(trimmed[i..i + 1u64]) }
+        else { out.push("_") }
+    }
+    let start = 0u64
+    while start < out.len() && out.byte(start) == 95u8 { start += 1u64 }
+    let end = out.len()
+    while end > start && out.byte(end - 1u64) == 95u8 { end -= 1u64 }
+    if start >= end { return "artist".clone() }
+    out[start..end].clone()
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+fn download_filename(name: str, kind: str, width: u64, height: u64, ext: str) -> str {
+    let base = sanitize_ascii(name)
+    let suffix = if kind == "desktop" { "desktop_banner" } else { "mobile_profile" }
+    "${base}_${width}x${height}_${suffix}.${ext}"
+}
+
+fn handle_extract(mut req: http.Request, cache: std.sync.Shared<std.sync.Mutex<Vec<str>>>, limiter: std.sync.Shared<std.sync.Mutex<pocapay_spotify.ratelimit.FixedWindow>>) -> http.Response needs { http.Client } {
+    let decision = check_rate(limiter, client_key(req))
+    match decision {
+        .Allowed => (),
+        .Limited { retry_after_s } => return error_json(429, "Too many requests").with_header("Retry-After", "${retry_after_s}"),
+    }
+    let raw_body = req.body_bytes()
+    if raw_body.len() > 4096u64 { return error_json(400, "Request body too large") }
+    let body_text = std.text.from_utf8_slice(raw_body) catch { _ => return error_json(400, "Invalid JSON body") }
+    let parsed = std.json.decode<ExtractRequest>(body_text) catch { _ => return error_json(400, "Invalid JSON body") }
+    let raw_input = std.text.trim(parsed.spotify_url).clone()
+    if raw_input.len() == 0u64 { return error_json(400, "Spotify URL is required") }
+    if raw_input.len() > pocapay_spotify.spotify.MAX_INPUT_LEN { return error_json(400, "Spotify URL is too long") }
+    let kind = match pocapay_spotify.spotify.parse_image_type(parsed.image_type) {
+        .Some(k) => k,
+        .None => return error_json(400, "Invalid imageType. Use \"mobile\" or \"desktop\""),
+    }
+    let media = match try pocapay_spotify.spotify.extract_media(cache, raw_input, kind) {
+        .Ok(m) => m,
+        .Err(e) => match e {
+            .NotFound => return error_json(404, "No image found for this artist"),
+            .BadInput(msg) => return error_json(400, msg),
+            .Upstream(_) => return error_json(502, "Failed to extract artist image"),
+        },
+    }
+    if media.images.len() == 0u64 { return error_json(404, "No image found for this artist") }
+    let sel = pocapay_spotify.spotify.ImageSource {
+        url: media.images[0u64].url.clone(),
+        width: media.images[0u64].width,
+        height: media.images[0u64].height,
+    }
+    let all = Vec.new<ImageJson>()
+    for i in 0..media.images.len() {
+        all.push(ImageJson { url: media.images[i].url.clone(), width: media.images[i].width, height: media.images[i].height })
+    }
+    let dl = pocapay_spotify.spotify.download_url(sel.url.clone(), media.artist_name.clone(), kind, sel.width, sel.height)
+    let out = ExtractResponse {
+        artist_name: media.artist_name.clone(),
+        artist_id: media.artist_id.clone(),
+        selected_image: ImageJson { url: sel.url.clone(), width: sel.width, height: sel.height },
+        all_images: all,
+        method: "spotify_web_player".clone(),
+        followers: media.followers,
+        monthly_listeners: media.monthly_listeners,
+        download_url: dl,
+    }
+    http.Response.json(200, out).with_header("X-Content-Type-Options", "nosniff")
+}
+
+fn handle_download(mut req: http.Request, limiter: std.sync.Shared<std.sync.Mutex<pocapay_spotify.ratelimit.FixedWindow>>) -> http.Response needs { http.Client } {
+    let decision = check_rate(limiter, client_key(req))
+    match decision {
+        .Allowed => (),
+        .Limited { retry_after_s } => return error_json(429, "Too many requests").with_header("Retry-After", "${retry_after_s}"),
+    }
+    let query = std.text.from_utf8_slice(req.query()) catch { _ => return error_json(400, "Bad query") }
+    let image_url = query_param(query, "url") ?? return error_json(400, "Missing url")
+    let name = query_param(query, "name") ?? return error_json(400, "Missing name")
+    let kind = query_param(query, "type") ?? return error_json(400, "Missing type")
+    if kind != "mobile" && kind != "desktop" { return error_json(400, "Invalid type") }
+    let width = parse_query_u64(query, "w") ?? return error_json(400, "Invalid w")
+    let height = parse_query_u64(query, "h") ?? return error_json(400, "Invalid h")
+    if name.len() > 200u64 { return error_json(400, "Name is too long") }
+    let u = http.parse_url(image_url) catch { _ => return error_json(400, "Invalid image URL") }
+    if u.scheme != http.Scheme.Https || u.port != 443u16 || !host_allowed(u.host) {
+        return error_json(400, "Image host is not allowed")
+    }
+    let headers = Vec.new<(str, str)>()
+    headers.push(("User-Agent", pocapay_spotify.spotify.USER_AGENT.clone()))
+    headers.push(("Accept", "image/jpeg,image/png,image/webp".clone()))
+    let opts = http.RequestOptions {
+        headers,
+        timeout: .Some(http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 8_000 }),
+        max_response_bytes: .Some(8_388_608u64),
+    }
+    let resp = http.Client.get(image_url, opts) catch { _ => return error_json(502, "Failed to download image") }
+    if resp.status != 200u16 { return error_json(502, "Failed to download image") }
+    let ct_raw = match resp.header("content-type") {
+        .Some(v) => v.clone(),
+        .None => return error_json(502, "Image response has no content type"),
+    }
+    let ext = match image_kind(ct_raw.clone()) {
+        .Some(e) => e,
+        .None => return error_json(502, "Image response is not supported"),
+    }
+    let filename = download_filename(name, kind, width, height, ext)
+    let bytes = resp.body
+    http.Response.bytes(200, bytes)
+        .with_header("Content-Type", ct_raw)
+        .with_header("Content-Disposition", "attachment; filename=\"${filename}\"")
+        .with_header("Cache-Control", "public, max-age=3600")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+fn handle_static(mut req: http.Request, cfg: AppConfig) -> http.Response needs { std.sys.Fs } {
+    let path = std.text.from_utf8_slice(req.path()) catch { _ => return error_json(400, "Bad path") }
+    let raw = if path == "/" { "/index.html".clone() } else { path.clone() }
+    let root = std.path.OsPath.from_str(cfg.public_dir.clone())
+    http.serve_file(root, raw, req, http.FileOptions { cache_control: .Some("public, max-age=300") })
+}
+
+pub layer App.Live(move cfg: AppConfig): http.App needs { http.Client, std.sys.Fs } {
+    let token_cache: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let limiter: std.sync.Shared<std.sync.Mutex<pocapay_spotify.ratelimit.FixedWindow>> = std.sync.Shared.new_mutex<pocapay_spotify.ratelimit.FixedWindow>(pocapay_spotify.ratelimit.FixedWindow.new())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/api/extract-artist-image", 1u32)?
+        b.add(http.Method.Get, "/api/download", 2u32)?
+        b.add(http.Method.Get, "/healthz", 3u32)?
+        b.add(http.Method.Get, "/", 4u32)?
+        b.add(http.Method.Get, "/*path", 5u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        match req.route_id() {
+            1u32 => handle_extract(mut req, token_cache, limiter),
+            2u32 => handle_download(mut req, limiter),
+            3u32 => http.Response.text(200, "ok\n"),
+            4u32 => handle_static(mut req, cfg),
+            5u32 => handle_static(mut req, cfg),
+            _ => error_json(404, "Not found"),
+        }
+    }
+}

@@ -1,0 +1,171 @@
+/// In-memory tests for the public HTTP API (no sockets, no real Spotify): success paths,
+/// validation, download proxy, rate limiting and upstream failures.
+namespace pocapay_spotify.api_tests
+
+const ID: str = "3Nrfpe0tUJi4K4DXYWgMUX"
+
+const EMBED_HTML: str = "<script id=\"__NEXT_DATA__\" type=\"application/json\">{\"props\":{\"pageProps\":{\"state\":{\"settings\":{\"session\":{\"accessToken\":\"tok123\"}}}}}}</script>"
+
+const COMBO_JSON: str = "{\"data\":{\"artistUnion\":{\"id\":\"3Nrfpe0tUJi4K4DXYWgMUX\",\"profile\":{\"name\":\"BTS\"},\"visuals\":{\"avatarImage\":{\"sources\":[{\"url\":\"https://i.scdn.co/image/avatar640\",\"width\":640,\"height\":640}]}},\"headerImage\":{\"data\":{\"sources\":[{\"url\":\"https://image-cdn-ak.spotifycdn.com/image/banner2660\",\"maxWidth\":2660,\"maxHeight\":1140}]}},\"stats\":{\"followers\":12,\"monthlyListeners\":34}},\"searchV2\":{\"artists\":{\"items\":[{\"data\":{\"uri\":\"spotify:artist:3Nrfpe0tUJi4K4DXYWgMUX\"}}]}}}}"
+
+const IMAGE_URL: str = "https://i.scdn.co/image/avatar640"
+
+fn get(v: std.json.Value, key: str) -> std.json.Value {
+    match try v.get(key) {
+        .Ok(x) => x,
+        .Err(_) => .Null,
+    }
+}
+
+fn as_str_or(v: std.json.Value, fb: str) -> str {
+    match v.as_str() {
+        .Some(s) => s,
+        .None => fb.clone(),
+    }
+}
+
+fn as_u64_or(v: std.json.Value, fb: u64) -> u64 {
+    match v.as_u64() {
+        .Some(n) => n,
+        .None => fb,
+    }
+}
+
+fn parsed_body(resp: http.Response) -> std.json.Value {
+    let text = match resp.body {
+        .Text(s) => s.clone(),
+        .Bytes(b) => std.text.from_utf8_slice(b) catch { _ => "".clone() },
+        _ => "".clone(),
+    }
+    match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => .Null,
+    }
+}
+
+fn body_text(resp: http.Response) -> str {
+    match resp.body {
+        .Text(s) => s.clone(),
+        .Bytes(b) => std.text.from_utf8_slice(b) catch { _ => "".clone() },
+        _ => "".clone(),
+    }
+}
+
+fn stub_config(pathfinder_status: u16, pathfinder_body: str, image_status: u16, image_ct: str, image_body: str) -> http.ClientStubConfig {
+    let embed = http.StubRoute.text(http.Method.Get, http.StubMatch.Url { url: pocapay_spotify.spotify.EMBED_URL.clone() }, 200u16, EMBED_HTML)
+    let pf_headers = http.ClientHeaders.new()
+    pf_headers.set("content-type", "application/json") catch { _ => () }
+    let pf = http.StubRoute.ok(http.Method.Post, http.StubMatch.Url { url: pocapay_spotify.spotify.PATHFINDER_URL.clone() }, pathfinder_status, pf_headers, std.bytes.of_str(pathfinder_body))
+    let img_headers = http.ClientHeaders.new()
+    img_headers.set("content-type", image_ct) catch { _ => () }
+    let img = http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: IMAGE_URL.clone() }, image_status, img_headers, std.bytes.of_str(image_body))
+    http.ClientStubConfig.empty().with_route(embed).with_route(pf).with_route(img)
+}
+
+fn post_extract(body: str) -> http.Response needs { http.App } {
+    http.call(http.Method.Post, "/api/extract-artist-image", "Content-Type: application/json", body)
+}
+
+test "mobile and desktop extraction return the public JSON contract" {
+    let config = stub_config(200u16, COMBO_JSON, 200u16, "image/jpeg", "img")
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+        let res = post_extract("{\"spotifyUrl\":\"https://open.spotify.com/artist/3Nrfpe0tUJi4K4DXYWgMUX\",\"imageType\":\"mobile\"}")
+        assert res.status == 200u16
+        let doc = parsed_body(res)
+        assert as_str_or(get(doc, "artistName"), "") == "BTS"
+        assert as_str_or(get(doc, "artistId"), "") == ID
+        assert as_str_or(get(doc, "method"), "") == "spotify_web_player"
+        assert as_u64_or(get(doc, "followers"), 0u64) == 12u64
+        assert as_u64_or(get(doc, "monthlyListeners"), 0u64) == 34u64
+        assert as_u64_or(get(get(doc, "selectedImage"), "width"), 0u64) == 640u64
+        assert as_str_or(get(doc, "downloadUrl"), "").contains("&type=mobile&w=640&h=640")
+
+        let res2 = post_extract("{\"spotifyUrl\":\"https://open.spotify.com/artist/3Nrfpe0tUJi4K4DXYWgMUX\",\"imageType\":\"desktop\"}")
+        assert res2.status == 200u16
+        let doc2 = parsed_body(res2)
+        assert as_u64_or(get(get(doc2, "selectedImage"), "width"), 0u64) == 2660u64
+        assert as_u64_or(get(get(doc2, "selectedImage"), "height"), 0u64) == 1140u64
+    }
+}
+
+test "search by name resolves through search then overview" {
+    let config = stub_config(200u16, COMBO_JSON, 200u16, "image/jpeg", "img")
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+        let res = post_extract("{\"spotifyUrl\":\"BTS\",\"imageType\":\"mobile\"}")
+        assert res.status == 200u16
+        assert as_str_or(get(parsed_body(res), "artistName"), "") == "BTS"
+    }
+}
+
+test "validation, method and missing artist are mapped to status codes" {
+    let config = stub_config(200u16, "{\"data\":{}}", 502u16, "text/html", "bad")
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+        assert post_extract("{").status == 400u16
+        assert post_extract("{\"spotifyUrl\":\"\",\"imageType\":\"mobile\"}").status == 400u16
+        assert post_extract("{\"spotifyUrl\":\"https://open.spotify.com/artist/3Nrfpe0tUJi4K4DXYWgMUX\",\"imageType\":\"video\"}").status == 400u16
+        assert post_extract("{\"spotifyUrl\":\"https://evil.com/artist/3Nrfpe0tUJi4K4DXYWgMUX\",\"imageType\":\"mobile\"}").status == 400u16
+        let not_found = post_extract("{\"spotifyUrl\":\"https://open.spotify.com/artist/3Nrfpe0tUJi4K4DXYWgMUX\",\"imageType\":\"mobile\"}")
+        assert not_found.status == 404u16
+        assert http.call(http.Method.Delete, "/api/extract-artist-image", "Content-Type: application/json", "{}").status == 405u16
+        assert http.call(http.Method.Get, "/nope").status == 404u16
+    }
+}
+
+test "upstream failure returns 502 without leaking details" {
+    let config = stub_config(500u16, "{\"error\":\"upstream detail\"}", 200u16, "image/jpeg", "img")
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+        let res = post_extract("{\"spotifyUrl\":\"https://open.spotify.com/artist/3Nrfpe0tUJi4K4DXYWgMUX\",\"imageType\":\"mobile\"}")
+        assert res.status == 502u16
+        let doc = parsed_body(res)
+        assert as_str_or(get(doc, "error"), "") == "Failed to extract artist image"
+    }
+}
+
+test "healthz and download proxy validate allowlists and headers" {
+    let config = stub_config(200u16, COMBO_JSON, 200u16, "image/jpeg", "abc")
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+        let health = http.call(http.Method.Get, "/healthz")
+        assert health.status == 200u16
+        assert body_text(health) == "ok\n"
+
+        let bad = http.call(http.Method.Get, "/api/download?url=https://evil.com/x.jpg&name=BTS&type=mobile&w=640&h=640")
+        assert bad.status == 400u16
+        let missing = http.call(http.Method.Get, "/api/download?url=https://i.scdn.co/image/avatar640&type=mobile")
+        assert missing.status == 400u16
+
+        let good = http.call(http.Method.Get, "/api/download?url=https://i.scdn.co/image/avatar640&name=BTS&type=mobile&w=640&h=640")
+        assert good.status == 200u16
+        assert good.content_type == "image/jpeg"
+        assert good.headers.contains("Content-Disposition: attachment; filename=\"BTS_640x640_mobile_profile.jpg\"")
+        assert body_text(good) == "abc"
+    }
+}
+
+test "non-image upstream is refused by the download proxy" {
+    let config = stub_config(200u16, COMBO_JSON, 200u16, "text/html", "<html>")
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+        let res = http.call(http.Method.Get, "/api/download?url=https://i.scdn.co/image/avatar640&name=BTS&type=mobile&w=640&h=640")
+        assert res.status == 502u16
+    }
+}
+
+test "31st request in the same window is rate limited with Retry-After" {
+    let config = stub_config(200u16, COMBO_JSON, 200u16, "image/jpeg", "img")
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+        let body = "{\"spotifyUrl\":\"https://open.spotify.com/artist/3Nrfpe0tUJi4K4DXYWgMUX\",\"imageType\":\"mobile\"}"
+        for i in 0..30u64 {
+            let r = post_extract(body)
+            assert r.status == 200u16
+        }
+        let limited = post_extract(body)
+        assert limited.status == 429u16
+        assert limited.headers.contains("Retry-After:")
+        assert parsed_body(limited).is_object()
+    }
+}
+
+test "sanitize_ascii trims underscores and keeps ascii alnum" {
+    assert pocapay_spotify.api.sanitize_ascii("  BTS  ") == "BTS"
+    assert pocapay_spotify.api.sanitize_ascii("Sofía Núñez") == "Sof__a_N____ez"
+    assert pocapay_spotify.api.sanitize_ascii("___") == "artist"
+}

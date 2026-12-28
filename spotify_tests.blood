@@ -1,0 +1,167 @@
+/// Unit tests for the Spotify Web Player client (no network): input classification, embed token
+/// extraction, overview/search parsing and image ordering.
+namespace pocapay_spotify.spotify_tests
+
+const ID: str = "3Nrfpe0tUJi4K4DXYWgMUX"
+
+const EMBED_HTML: str = "<!DOCTYPE html><script id=\"__NEXT_DATA__\" type=\"application/json\">{\"props\":{\"pageProps\":{\"state\":{\"settings\":{\"session\":{\"accessToken\":\"tok123\",\"isAnonymous\":true}}}}}}</script>"
+
+const EMBED_EMPTY_TOKEN: str = "<script id=\"__NEXT_DATA__\" type=\"application/json\">{\"props\":{\"pageProps\":{\"state\":{\"settings\":{\"session\":{\"accessToken\":\"  \"}}}}}}</script>"
+
+const OVERVIEW_JSON: str = "{\"data\":{\"artistUnion\":{\"id\":\"3Nrfpe0tUJi4K4DXYWgMUX\",\"uri\":\"spotify:artist:3Nrfpe0tUJi4K4DXYWgMUX\",\"profile\":{\"name\":\"BTS\"},\"visuals\":{\"avatarImage\":{\"sources\":[{\"url\":\"https://i.scdn.co/image/avatar640\",\"width\":640,\"height\":640},{\"url\":\"https://i.scdn.co/image/avatar160\",\"width\":160,\"height\":160},{\"url\":\"https://i.scdn.co/image/avatar320\",\"width\":320,\"height\":320}]}},\"headerImage\":{\"data\":{\"sources\":[{\"url\":\"https://image-cdn-ak.spotifycdn.com/image/banner1920a\",\"maxWidth\":1920,\"maxHeight\":1080},{\"url\":\"https://image-cdn-ak.spotifycdn.com/image/banner1920b\",\"maxWidth\":1920,\"maxHeight\":1080},{\"url\":\"https://image-cdn-ak.spotifycdn.com/image/banner2660\",\"maxWidth\":2660,\"maxHeight\":1140},{\"url\":\"https://image-cdn-ak.spotifycdn.com/image/banner2660\",\"maxWidth\":1494,\"maxHeight\":640}]}},\"stats\":{\"followers\":92272274,\"monthlyListeners\":29755414}}}}"
+
+const NO_HEADER_JSON: str = "{\"data\":{\"artistUnion\":{\"id\":\"3Nrfpe0tUJi4K4DXYWgMUX\",\"profile\":{\"name\":\"Sin Banner\"},\"visuals\":{\"avatarImage\":{\"sources\":[{\"url\":\"https://i.scdn.co/image/a\",\"width\":320,\"height\":320}]}}}}}"
+
+const SEARCH_JSON: str = "{\"data\":{\"searchV2\":{\"artists\":{\"items\":[{\"data\":{\"uri\":\"spotify:artist:3Nrfpe0tUJi4K4DXYWgMUX\"}}]}}}}"
+
+const SEARCH_EMPTY_JSON: str = "{\"data\":{\"searchV2\":{\"artists\":{\"items\":[]}}}}"
+
+test "input classification accepts artist URLs and URIs and rejects fake hosts" {
+    match pocapay_spotify.spotify.classify_input("https://open.spotify.com/artist/3Nrfpe0tUJi4K4DXYWgMUX?si=abc") {
+        .ArtistId(id) => assert id == ID,
+        _ => assert false,
+    }
+    match pocapay_spotify.spotify.classify_input("https://open.spotify.com/intl-es/artist/3Nrfpe0tUJi4K4DXYWgMUX") {
+        .ArtistId(id) => assert id == ID,
+        _ => assert false,
+    }
+    match pocapay_spotify.spotify.classify_input("spotify:artist:3Nrfpe0tUJi4K4DXYWgMUX") {
+        .ArtistId(id) => assert id == ID,
+        _ => assert false,
+    }
+    match pocapay_spotify.spotify.classify_input("https://open.spotify.com.evil/artist/3Nrfpe0tUJi4K4DXYWgMUX") {
+        .Invalid(_) => assert true,
+        _ => assert false,
+    }
+    match pocapay_spotify.spotify.classify_input("https://evilspotify.com/artist/3Nrfpe0tUJi4K4DXYWgMUX") {
+        .Invalid(_) => assert true,
+        _ => assert false,
+    }
+    match pocapay_spotify.spotify.classify_input("https://open.spotify.com/artist/corto") {
+        .Invalid(_) => assert true,
+        _ => assert false,
+    }
+    match pocapay_spotify.spotify.classify_input("spotify:artist:short") {
+        .Invalid(_) => assert true,
+        _ => assert false,
+    }
+}
+
+test "names become searches and empty or overlong input is invalid" {
+    match pocapay_spotify.spotify.classify_input("  BTS  ") {
+        .Search(term) => assert term == "BTS",
+        _ => assert false,
+    }
+    match pocapay_spotify.spotify.classify_input("   ") {
+        .Invalid(_) => assert true,
+        _ => assert false,
+    }
+    let long = std.text.with_capacity(201u64)
+    for i in 0..201u64 { long.push("a") }
+    match pocapay_spotify.spotify.classify_input(long) {
+        .Invalid(_) => assert true,
+        _ => assert false,
+    }
+    match pocapay_spotify.spotify.classify_input("spotify.link/abc") {
+        .Invalid(_) => assert true,
+        _ => assert false,
+    }
+}
+
+test "embed token extracts accessToken and rejects missing or blank tokens" {
+    match pocapay_spotify.spotify.extract_embed_token(EMBED_HTML) {
+        .Some(tok) => assert tok == "tok123",
+        .None => assert false,
+    }
+    assert pocapay_spotify.spotify.extract_embed_token("<html></html>").is_none()
+    assert pocapay_spotify.spotify.extract_embed_token(EMBED_EMPTY_TOKEN).is_none()
+}
+
+test "overview parsing picks real dimensions, dedupes and orders sources" {
+    match try pocapay_spotify.spotify.parse_overview(OVERVIEW_JSON, ID) {
+        .Ok(artist) => {
+            assert artist.name == "BTS"
+            assert artist.id == ID
+            assert artist.followers == 92272274u64
+            assert artist.monthly_listeners == 29755414u64
+            assert artist.avatar.len() == 3u64
+            assert artist.avatar[0u64].width == 640u64
+            assert artist.banner.len() == 3u64
+            assert artist.banner[0u64].url == "https://image-cdn-ak.spotifycdn.com/image/banner2660"
+            assert artist.banner[0u64].width == 2660u64
+            assert artist.banner[0u64].height == 1140u64
+            assert artist.banner[1u64].width == 1920u64
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "select_media returns mobile or desktop and rejects missing banners" {
+    match try pocapay_spotify.spotify.parse_overview(OVERVIEW_JSON, ID) {
+        .Ok(artist) => match try pocapay_spotify.spotify.select_media(artist, .Desktop) {
+            .Ok(desktop) => {
+                assert desktop.images[0u64].width == 2660u64
+                assert desktop.artist_name == "BTS"
+            }
+            .Err(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    match try pocapay_spotify.spotify.parse_overview(NO_HEADER_JSON, ID) {
+        .Ok(artist) => match try pocapay_spotify.spotify.select_media(artist, .Mobile) {
+            .Ok(mobile) => assert mobile.images[0u64].width == 320u64,
+            .Err(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    match try pocapay_spotify.spotify.parse_overview(NO_HEADER_JSON, ID) {
+        .Ok(artist) => match try pocapay_spotify.spotify.select_media(artist, .Desktop) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e is .NotFound,
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "search parsing extracts the first artist URI and handles empty results" {
+    match try pocapay_spotify.spotify.parse_search_artist_id(SEARCH_JSON) {
+        .Ok(id) => assert id == ID,
+        .Err(_) => assert false,
+    }
+    match try pocapay_spotify.spotify.parse_search_artist_id(SEARCH_EMPTY_JSON) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .NotFound,
+    }
+}
+
+test "query bodies carry operation names, hashes and variables" {
+    let overview = pocapay_spotify.spotify.overview_body(ID)
+    assert overview.contains("\"operationName\":\"queryArtistOverview\"")
+    assert overview.contains(pocapay_spotify.spotify.ARTIST_OVERVIEW_HASH)
+    assert overview.contains("\"uri\":\"spotify:artist:3Nrfpe0tUJi4K4DXYWgMUX\"")
+    assert overview.contains("\"preReleaseV2\":false")
+    let search = pocapay_spotify.spotify.search_body("BTS")
+    assert search.contains("\"operationName\":\"searchDesktop\"")
+    assert search.contains(pocapay_spotify.spotify.SEARCH_DESKTOP_HASH)
+    assert search.contains("\"searchTerm\":\"BTS\"")
+    assert search.contains("\"preReleaseV2\"") == false
+}
+
+test "download_url percent-encodes the name and image URL" {
+    let url = pocapay_spotify.spotify.download_url("https://i.scdn.co/image/ab6761610000e5eb", "Sofía Núñez & Co", .Mobile, 640u64, 640u64)
+    assert url.starts_with("/api/download?url=https://i.scdn.co/image/ab6761610000e5eb")
+    assert url.contains("&name=Sof%C3%ADa%20N%C3%BA%C3%B1ez%20%26%20Co")
+    assert url.contains("&type=mobile&w=640&h=640")
+}
+
+test "image type parsing accepts only mobile and desktop" {
+    match pocapay_spotify.spotify.parse_image_type("mobile") {
+        .Some(kind) => assert kind is .Mobile,
+        .None => assert false,
+    }
+    match pocapay_spotify.spotify.parse_image_type("desktop") {
+        .Some(kind) => assert kind is .Desktop,
+        .None => assert false,
+    }
+    assert pocapay_spotify.spotify.parse_image_type("video").is_none()
+}

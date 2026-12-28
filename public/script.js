@@ -34,10 +34,8 @@ document.addEventListener('DOMContentLoaded', function () {
       desktop_banner: 'DESKTOP_BANNER',
       unknown_size: 'UNKNOWN SIZE',
       source: 'SOURCE',
-      spotify_api: 'SPOTIFY API',
-      web_scraper: 'WEB SCRAPER',
-      local_fallback: 'LOCAL SCRAPER (FALLBACK)',
-      genres: 'GENRES',
+      spotify_web_player: 'SPOTIFY WEB PLAYER',
+      monthly_listeners: 'MONTHLY LISTENERS',
       followers: 'FOLLOWERS',
       brand_tag: 'BY POCAPAY GO',
       brought_by: 'BROUGHT TO YOU BY',
@@ -92,10 +90,8 @@ document.addEventListener('DOMContentLoaded', function () {
       desktop_banner: 'BANNER_ESCRITORIO',
       unknown_size: 'TAMAÑO DESCONOCIDO',
       source: 'FUENTE',
-      spotify_api: 'API SPOTIFY',
-      web_scraper: 'WEB SCRAPER',
-      local_fallback: 'SCRAPER LOCAL (FALLBACK)',
-      genres: 'GÉNEROS',
+      spotify_web_player: 'REPRODUCTOR WEB DE SPOTIFY',
+      monthly_listeners: 'OYENTES MENSUALES',
       followers: 'SEGUIDORES',
       brand_tag: 'POR POCAPAY GO',
       brought_by: 'TRAÍDO POR',
@@ -131,10 +127,21 @@ document.addEventListener('DOMContentLoaded', function () {
   };
 
   let currentLang = 'es';
+  try {
+    const savedLang = localStorage.getItem('lang');
+    if (savedLang === 'en' || savedLang === 'es') currentLang = savedLang;
+  } catch (e) {
+    // Storage may be unavailable in private or restricted contexts.
+  }
 
   // Language Switcher Logic
   langBtn.addEventListener('click', () => {
     currentLang = currentLang === 'en' ? 'es' : 'en';
+    try {
+      localStorage.setItem('lang', currentLang);
+    } catch (e) {
+      // Ignore storage failures; the switch still works for this page.
+    }
     updateLanguage();
   });
 
@@ -172,8 +179,11 @@ document.addEventListener('DOMContentLoaded', function () {
     document.querySelectorAll('[data-i18n-title]').forEach(el => {
       const key = el.getAttribute('data-i18n-title');
       if (t[key]) {
-        el.textContent = t[key];
-        // Also update the document title
+        if (el.tagName === 'TITLE') {
+          el.textContent = t[key];
+        } else {
+          el.setAttribute('content', t[key]);
+        }
         document.title = t[key];
       }
     });
@@ -324,10 +334,12 @@ document.addEventListener('DOMContentLoaded', function () {
     const artistName = artistData.artistName || artistData.artistId;
     artistNameElement.textContent = artistName;
 
-    if (artistData.genres && artistData.followers) {
-      artistDetailsElement.textContent = `${t.genres}: ${artistData.genres.slice(0, 3).join(', ').toUpperCase()} // ${t.followers}: ${formatNumber(artistData.followers)}`;
+    const followers = Number(artistData.followers) || 0;
+    const monthlyListeners = Number(artistData.monthlyListeners) || 0;
+    if (followers > 0 || monthlyListeners > 0) {
+      artistDetailsElement.textContent = `${t.monthly_listeners}: ${formatNumber(monthlyListeners)} // ${t.followers}: ${formatNumber(followers)}`;
     } else {
-      artistDetailsElement.textContent = (artistData.note || t.banner_fallback).toUpperCase();
+      artistDetailsElement.textContent = t.banner_fallback;
     }
 
     // Clear previous images
@@ -364,19 +376,9 @@ document.addEventListener('DOMContentLoaded', function () {
     downloadBtn.className = 'download-btn';
     downloadBtn.textContent = t.download_asset;
     downloadBtn.onclick = () => {
-      const link = document.createElement('a');
-      link.href = selectedImage.url;
-
-      const cleanArtistName = artistName.replace(/[^a-zA-Z0-9]/g, '_');
-      const dimensions = selectedImage.width && selectedImage.height ?
-        `_${selectedImage.width}x${selectedImage.height}` : '';
-      const typeLabelFile = imageType === 'mobile' ? 'mobile_profile' : 'desktop_banner';
-
-      link.download = `${cleanArtistName}${dimensions}_${typeLabelFile}.jpg`;
-      link.target = '_blank';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      if (artistData.downloadUrl) {
+        window.location.href = artistData.downloadUrl;
+      }
     };
 
     imageCard.appendChild(img);
@@ -394,20 +396,8 @@ document.addEventListener('DOMContentLoaded', function () {
 
     // Method Badge
     const methodBadge = document.createElement('div');
-    let methodClass = 'api';
-    let methodText = t.spotify_api;
-
-    if (artistData.method !== 'spotify_api') {
-      methodClass = 'puppeteer';
-      methodText = t.web_scraper;
-      if (artistData.usedFallback) {
-        methodClass = 'fallback';
-        methodText = t.local_fallback;
-      }
-    }
-
-    methodBadge.className = `method-badge ${methodClass}`;
-    methodBadge.textContent = `${t.source}: ${methodText}`;
+    methodBadge.className = 'method-badge api';
+    methodBadge.textContent = `${t.source}: ${t.spotify_web_player}`;
     imageCard.appendChild(methodBadge);
 
     imageContainer.appendChild(imageCard);
@@ -417,6 +407,15 @@ document.addEventListener('DOMContentLoaded', function () {
 
     // Scroll to results
     resultSection.scrollIntoView({ behavior: 'smooth' });
+
+    // Show the Instagram modal once, three seconds after a successful extraction.
+    clearTimeout(modalTimeout);
+    if (shouldShowModal()) {
+      modalTimeout = setTimeout(() => {
+        showModal();
+        modalTimeout = null;
+      }, 3000);
+    }
   }
 
   function showError(message) {
@@ -444,9 +443,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
   const MODAL_STORAGE_KEY = 'instagram_modal_dismissed';
   let modalShown = false;
-  let exitIntentTriggered = false;
   let modalTimeout = null; // Track timeout to prevent multiple modals
-  let exitIntentDebounce = null; // Debounce for exit-intent
 
   // Check if user has dismissed the modal permanently
   function shouldShowModal() {
@@ -472,41 +469,6 @@ document.addEventListener('DOMContentLoaded', function () {
       localStorage.setItem(MODAL_STORAGE_KEY, 'true');
     }
   }
-
-  // Exit-Intent Detection with debounce (modal disabled for exit-intent)
-  function handleMouseLeave(e) {
-    // Debounce to prevent multiple triggers
-    if (exitIntentDebounce) return;
-
-    // Trigger when mouse moves to top of viewport (leaving page)
-    if (e.clientY < 10 && !exitIntentTriggered && shouldShowModal()) {
-      exitIntentDebounce = setTimeout(() => {
-        exitIntentDebounce = null;
-      }, 100);
-
-      // showModal(); // Disabled: modal now only opens after image extraction
-      exitIntentTriggered = true;
-    }
-  }
-
-  // Post-Extraction Success Trigger
-  const originalDisplayResults = displayResults;
-  displayResults = function (artistData, imageType) {
-    originalDisplayResults(artistData, imageType);
-
-    // Clear any existing timeout to prevent multiple modals
-    if (modalTimeout) {
-      clearTimeout(modalTimeout);
-    }
-
-    // Show modal 3 seconds after successful extraction
-    if (shouldShowModal()) {
-      modalTimeout = setTimeout(() => {
-        showModal();
-        modalTimeout = null;
-      }, 3000);
-    }
-  };
 
   // Mobile Instructions Toggle
   const instructions = document.querySelector('.instructions');
@@ -537,9 +499,6 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   // Event Listeners
-  document.addEventListener('mouseleave', handleMouseLeave);
-
-  // Mobile-friendly trigger logic removed as it was commented out
 
   // Close modal on overlay click
   modal.addEventListener('click', (e) => {

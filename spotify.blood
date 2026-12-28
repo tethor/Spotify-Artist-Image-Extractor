@@ -1,0 +1,606 @@
+/// Spotify Web Player (pathfinder GraphQL) client: input classification, anonymous embed token
+/// cache, artist overview/search parsing and image source selection. No Spotify credentials,
+/// no headless browser and no Node dependencies.
+namespace pocapay_spotify.spotify
+
+pub const USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
+pub const EMBED_URL: str = "https://open.spotify.com/embed/artist/3Nrfpe0tUJi4K4DXYWgMUX"
+pub const PATHFINDER_URL: str = "https://api-partner.spotify.com/pathfinder/v2/query"
+pub const ARTIST_OVERVIEW_OPERATION: str = "queryArtistOverview"
+pub const ARTIST_OVERVIEW_HASH: str = "5b9e64f43843fa3a9b6a98543600299b0a2cbbbccfdcdcef2402eb9c1017ca4c"
+pub const SEARCH_DESKTOP_OPERATION: str = "searchDesktop"
+pub const SEARCH_DESKTOP_HASH: str = "21b3fe49546912ba782db5c47e9ef5a7dbd20329520ba0c7d0fcfadee671d24e"
+pub const MAX_INPUT_LEN: u64 = 512u64
+pub const MAX_SEARCH_LEN: u64 = 200u64
+
+@derive(Copy, Eq)
+pub enum ImageType {
+    Mobile,
+    Desktop,
+}
+
+pub fn parse_image_type(raw: str) -> Option<ImageType> {
+    let s = std.text.trim(raw)
+    if s == "mobile" { .Some(.Mobile) }
+    else if s == "desktop" { .Some(.Desktop) }
+    else { .None }
+}
+
+pub fn image_type_text(kind: ImageType) -> str {
+    match kind {
+        .Mobile => "mobile",
+        .Desktop => "desktop",
+    }
+}
+
+pub enum Input {
+    ArtistId(str),
+    Search(str),
+    Invalid(str),
+}
+
+pub enum UpstreamError {
+    NotFound,
+    BadInput(str),
+    Upstream(str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct ImageSource {
+    pub url: str
+    pub width: u64
+    pub height: u64
+}
+
+pub struct Artist {
+    pub id: str
+    pub name: str
+    pub followers: u64
+    pub monthly_listeners: u64
+    pub avatar: Vec<ImageSource>
+    pub banner: Vec<ImageSource>
+}
+
+pub struct ExtractMedia {
+    pub artist_id: str
+    pub artist_name: str
+    pub followers: u64
+    pub monthly_listeners: u64
+    pub images: Vec<ImageSource>
+}
+
+// ---------------------------------------------------------------------------
+// input classification
+// ---------------------------------------------------------------------------
+
+fn is_alnum_ascii(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+fn is_intl_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+}
+
+pub fn valid_artist_id(id: str) -> bool {
+    if id.len() != 22u64 { return false }
+    for i in 0..id.len() {
+        if !is_alnum_ascii(id.byte(i)) { return false }
+    }
+    true
+}
+
+fn id_end_ok(after: str) -> bool {
+    after.len() == 22u64 || (after.len() > 22u64 && after.byte(22u64) == 47u8)
+}
+
+/// Artist ID from an `open.spotify.com` target path (`/intl-xx?` optional, `/artist/<22>`).
+pub fn artist_id_from_target(target: str) -> Option<str> {
+    let q = std.text.find(target, "?") catch { _ => target.len() }
+    let h = std.text.find(target, "#") catch { _ => target.len() }
+    let end = if q < h { q } else { h }
+    let rest = target[0u64..end].clone()
+    if rest.starts_with("/intl-") {
+        let slash = std.text.find_from(rest, "/", 6u64) catch { _ => return .None }
+        let loc = rest[6u64..slash].clone()
+        if loc.len() == 0u64 { return .None }
+        for i in 0..loc.len() {
+            if !is_intl_char(loc.byte(i)) { return .None }
+        }
+        rest = rest[slash..].clone()
+    }
+    if !rest.starts_with("/artist/") { return .None }
+    let after = rest[8u64..].clone()
+    if after.len() < 22u64 { return .None }
+    let id = after[0u64..22u64].clone()
+    if !valid_artist_id(id) || !id_end_ok(after) { return .None }
+    .Some(id)
+}
+
+/// Classify pasted input as a Spotify artist ID, a search term or invalid input.
+pub fn classify_input(raw: str) -> Input {
+    let s = std.text.trim(raw).clone()
+    if s.len() == 0u64 { return .Invalid("Please enter a URL or Artist Name".clone()) }
+    if s.starts_with("spotify:") {
+        if s.starts_with("spotify:artist:") {
+            let id = s[15u64..].clone()
+            if valid_artist_id(id) { return .ArtistId(id) }
+        }
+        return .Invalid("Please enter a valid Spotify URL or artist name".clone())
+    }
+    let looks_url = s.contains("://") || s.contains("spotify.com") || s.contains("spotify.link") || s.contains("spoti.fi") || s.starts_with("www.")
+    if !looks_url {
+        if s.len() > MAX_SEARCH_LEN { return .Invalid("Artist name is too long".clone()) }
+        return .Search(s)
+    }
+    if s.len() > MAX_INPUT_LEN { return .Invalid("Spotify URL is too long".clone()) }
+    let u = http.parse_url(s) catch { _ => return .Invalid("Please enter a valid Spotify URL or artist name".clone()) }
+    if u.scheme != http.Scheme.Https || u.port != 443u16 { return .Invalid("Please enter a valid Spotify URL or artist name".clone()) }
+    let host = std.text.ascii_lower_str(u.host)
+    if host != "open.spotify.com" { return .Invalid("Please enter a valid Spotify URL or artist name".clone()) }
+    match artist_id_from_target(u.target) {
+        .Some(id) => .ArtistId(id),
+        .None => .Invalid("Please enter a valid Spotify URL or artist name".clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// request bodies
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+struct PersistedQuery {
+    pub version: u64
+    @std.Json(rename: "sha256Hash") pub hash: str
+}
+
+@derive(std.Json)
+struct GqlExtensions {
+    @std.Json(rename: "persistedQuery") pub persisted_query: PersistedQuery
+}
+
+@derive(std.Json)
+struct OverviewVariables {
+    pub uri: str
+    pub locale: str
+    @std.Json(rename: "preReleaseV2") pub pre_release_v2: bool
+}
+
+@derive(std.Json)
+struct OverviewBody {
+    @std.Json(rename: "operationName") pub operation_name: str
+    pub variables: OverviewVariables
+    pub extensions: GqlExtensions
+}
+
+@derive(std.Json)
+struct SearchVariables {
+    pub offset: u64
+    pub limit: u64
+    @std.Json(rename: "numberOfTopResults") pub top_results: u64
+    @std.Json(rename: "includeAudiobooks") pub include_audiobooks: bool
+    @std.Json(rename: "includeArtistHasConcertsField") pub include_concerts: bool
+    @std.Json(rename: "includePreReleases") pub include_pre_releases: bool
+    @std.Json(rename: "includeAuthors") pub include_authors: bool
+    @std.Json(rename: "includeEpisodeContentRatingsV2") pub include_ratings_v2: bool
+    @std.Json(rename: "searchTerm") pub search_term: str
+}
+
+@derive(std.Json)
+struct SearchBody {
+    @std.Json(rename: "operationName") pub operation_name: str
+    pub variables: SearchVariables
+    pub extensions: GqlExtensions
+}
+
+pub fn overview_body(artist_id: str) -> str {
+    let body = OverviewBody {
+        operation_name: ARTIST_OVERVIEW_OPERATION.clone(),
+        variables: OverviewVariables {
+            uri: "spotify:artist:${artist_id}",
+            locale: "".clone(),
+            pre_release_v2: false,
+        },
+        extensions: GqlExtensions {
+            persisted_query: PersistedQuery { version: 1u64, hash: ARTIST_OVERVIEW_HASH.clone() },
+        },
+    }
+    std.json.encode(body)
+}
+
+pub fn search_body(term: str) -> str {
+    let body = SearchBody {
+        operation_name: SEARCH_DESKTOP_OPERATION.clone(),
+        variables: SearchVariables {
+            offset: 0u64,
+            limit: 5u64,
+            top_results: 5u64,
+            include_audiobooks: false,
+            include_concerts: false,
+            include_pre_releases: true,
+            include_authors: false,
+            include_ratings_v2: false,
+            search_term: term.clone(),
+        },
+        extensions: GqlExtensions {
+            persisted_query: PersistedQuery { version: 1u64, hash: SEARCH_DESKTOP_HASH.clone() },
+        },
+    }
+    std.json.encode(body)
+}
+
+// ---------------------------------------------------------------------------
+// embed token
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+struct EmbedRoot {
+    props: Option<EmbedProps> = .None
+}
+
+@derive(std.Json)
+struct EmbedProps {
+    @std.Json(rename: "pageProps") page_props: Option<EmbedPageProps> = .None
+}
+
+@derive(std.Json)
+struct EmbedPageProps {
+    state: Option<EmbedState> = .None
+}
+
+@derive(std.Json)
+struct EmbedState {
+    settings: Option<EmbedSettings> = .None
+}
+
+@derive(std.Json)
+struct EmbedSettings {
+    session: Option<EmbedSession> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct EmbedSession {
+    access_token: Option<str> = .None
+}
+
+/// Anonymous accessToken from the embed player's `__NEXT_DATA__` JSON.
+pub fn extract_embed_token(html: str) -> Option<str> {
+    let marker = std.text.find(html, "__NEXT_DATA__") catch { _ => return .None }
+    let tag_end = std.text.find_from(html, ">", marker + 13u64) catch { _ => return .None }
+    let start = tag_end + 1u64
+    if start >= html.len() { return .None }
+    let close = std.text.find_from(html, "</script>", start) catch { _ => return .None }
+    let raw = html[start..close].clone()
+    let doc = std.json.decode<EmbedRoot>(raw) catch { _ => return .None }
+    let props = match doc.props { .Some(p) => p, .None => return .None }
+    let page = match props.page_props { .Some(p) => p, .None => return .None }
+    let state = match page.state { .Some(s) => s, .None => return .None }
+    let settings = match state.settings { .Some(s) => s, .None => return .None }
+    let session = match settings.session { .Some(s) => s, .None => return .None }
+    let raw_tok = match session.access_token { .Some(t) => t, .None => return .None }
+    let tok = std.text.trim(raw_tok).clone()
+    if tok.len() == 0u64 { .None } else { .Some(tok) }
+}
+
+// ---------------------------------------------------------------------------
+// pathfinder responses
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+struct OverviewResponse {
+    data: Option<OverviewData> = .None
+}
+
+@derive(std.Json)
+struct OverviewData {
+    @std.Json(rename: "artistUnion") artist_union: Option<ArtistUnion> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ArtistUnion {
+    id: Option<str> = .None
+    uri: Option<str> = .None
+    profile: Option<OverviewProfile> = .None
+    visuals: Option<Visuals> = .None
+    header_image: Option<HeaderImage> = .None
+    stats: Option<Stats> = .None
+}
+
+@derive(std.Json)
+struct OverviewProfile {
+    name: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Visuals {
+    avatar_image: Option<AvatarImage> = .None
+}
+
+@derive(std.Json)
+struct AvatarImage {
+    sources: Vec<AvatarSource> = Vec.new()
+}
+
+@derive(std.Json)
+struct AvatarSource {
+    url: str = ""
+    width: u64 = 0
+    height: u64 = 0
+}
+
+@derive(std.Json)
+struct HeaderImage {
+    data: Option<HeaderImageData> = .None
+}
+
+@derive(std.Json)
+struct HeaderImageData {
+    sources: Vec<BannerSource> = Vec.new()
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct BannerSource {
+    url: str = ""
+    max_width: u64 = 0
+    max_height: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Stats {
+    followers: u64 = 0
+    monthly_listeners: u64 = 0
+}
+
+@derive(std.Json)
+struct SearchResponse {
+    data: Option<SearchData> = .None
+}
+
+@derive(std.Json)
+struct SearchData {
+    @std.Json(rename: "searchV2") search_v2: Option<SearchV2> = .None
+}
+
+@derive(std.Json)
+struct SearchV2 {
+    artists: Option<SearchArtists> = .None
+}
+
+@derive(std.Json)
+struct SearchArtists {
+    items: Vec<SearchArtistItem> = Vec.new()
+}
+
+@derive(std.Json)
+struct SearchArtistItem {
+    data: Option<SearchArtist> = .None
+}
+
+@derive(std.Json)
+struct SearchArtist {
+    uri: Option<str> = .None
+}
+
+fn artist_id_from_uri(uri: str) -> Option<str> {
+    if !uri.starts_with("spotify:artist:") { return .None }
+    let id = uri[15u64..].clone()
+    if valid_artist_id(id) { .Some(id) } else { .None }
+}
+
+fn source_area(s: ImageSource) -> u64 {
+    std.u64.saturating_mul(s.width, s.height)
+}
+
+fn source_better(a: ImageSource, b: ImageSource) -> bool {
+    let aa = source_area(a)
+    let ab = source_area(b)
+    if aa != ab { aa > ab } else { a.width > b.width }
+}
+
+/// Remove empty/invalid sources, dedupe by URL (keeping the largest area), sort by area desc
+/// and width desc.
+pub fn normalize_sources(sources: Vec<ImageSource>) -> Vec<ImageSource> {
+    let deduped = Vec.new<ImageSource>()
+    for i in 0..sources.len() {
+        let u = std.text.trim(sources[i].url).clone()
+        if u.len() == 0u64 || sources[i].width == 0u64 || sources[i].height == 0u64 { continue }
+        let item = ImageSource { url: u.clone(), width: sources[i].width, height: sources[i].height }
+        let found: i64 = -1i64
+        for j in 0..deduped.len() {
+            if deduped[j].url == u { found = j.to_i64(); break }
+        }
+        if found < 0i64 {
+            deduped.push(item)
+        } else {
+            let idx = found.to_u64()
+            if source_better(item, deduped[idx]) {
+                deduped[idx] = item
+            }
+        }
+    }
+    deduped.sort_by(|a: ImageSource, b: ImageSource| -> std.Ordering {
+        if source_better(a, b) { .Less }
+        else if source_better(b, a) { .Greater }
+        else { .Equal }
+    })
+    deduped
+}
+
+pub fn parse_overview(json: str, fallback_id: str) -> Artist fails { UpstreamError } {
+    let resp = std.json.decode<OverviewResponse>(json) catch { _ => fail .Upstream("invalid overview json") }
+    let data = match resp.data { .Some(d) => d, .None => fail .NotFound }
+    let au = match data.artist_union { .Some(a) => a, .None => fail .NotFound }
+    let profile = match au.profile { .Some(p) => p, .None => fail .NotFound }
+    let name = std.text.trim(profile.name).clone()
+    if name.len() == 0u64 { fail .NotFound }
+    let id = fallback_id.clone()
+    if au.id is .Some(raw_id) {
+        let cleaned = std.text.trim(raw_id).clone()
+        if valid_artist_id(cleaned) { id = cleaned }
+    } else if au.uri is .Some(uri) {
+        if artist_id_from_uri(uri) is .Some(cleaned) { id = cleaned }
+    }
+    let followers = if au.stats is .Some(st) { st.followers } else { 0u64 }
+    let monthly = if au.stats is .Some(st) { st.monthly_listeners } else { 0u64 }
+    let avatar = Vec.new<ImageSource>()
+    if au.visuals is .Some(vi) && vi.avatar_image is .Some(ai) {
+        for i in 0..ai.sources.len() {
+            let s = ai.sources[i]
+            avatar.push(ImageSource { url: s.url.clone(), width: s.width, height: s.height })
+        }
+    }
+    let banner = Vec.new<ImageSource>()
+    if au.header_image is .Some(hi) && hi.data is .Some(hd) {
+        for i in 0..hd.sources.len() {
+            let s = hd.sources[i]
+            banner.push(ImageSource { url: s.url.clone(), width: s.max_width, height: s.max_height })
+        }
+    }
+    Artist {
+        id,
+        name,
+        followers,
+        monthly_listeners: monthly,
+        avatar: normalize_sources(avatar),
+        banner: normalize_sources(banner),
+    }
+}
+
+pub fn parse_search_artist_id(json: str) -> str fails { UpstreamError } {
+    let resp = std.json.decode<SearchResponse>(json) catch { _ => fail .Upstream("invalid search json") }
+    let data = match resp.data { .Some(d) => d, .None => fail .NotFound }
+    let sv = match data.search_v2 { .Some(s) => s, .None => fail .NotFound }
+    let artists = match sv.artists { .Some(a) => a, .None => fail .NotFound }
+    if artists.items.len() == 0u64 { fail .NotFound }
+    let first = match artists.items[0u64].data { .Some(a) => a, .None => fail .NotFound }
+    let uri = match first.uri { .Some(u) => u, .None => fail .NotFound }
+    match artist_id_from_uri(uri) {
+        .Some(id) => id,
+        .None => fail .Upstream("invalid artist uri"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// network client
+// ---------------------------------------------------------------------------
+
+fn clear_token(cache: std.sync.Shared<std.sync.Mutex<Vec<str>>>) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(cache, |mut tokens: Vec<str>| {
+        tokens.clear()
+    })
+}
+
+fn token_for(cache: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str needs { http.Client } fails { UpstreamError } {
+    let existing = "".clone()
+    std.sync.Shared.with_mutex<Vec<str>, ()>(cache, |mut tokens: Vec<str>| {
+        if tokens.len() > 0u64 { existing = tokens[0u64].clone() }
+    })
+    if existing.len() > 0u64 { return existing }
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("User-Agent", USER_AGENT.clone()))
+    headers.push(("Accept-Language", "en-US,en;q=0.9".clone()))
+    let opts = http.RequestOptions {
+        headers,
+        timeout: .Some(http.ClientTimeout { connect_ms: 10_000, headers_ms: 15_000, total_ms: 20_000, idle_ms: 10_000 }),
+        max_response_bytes: .Some(200_000u64),
+    }
+    let resp = http.Client.get(EMBED_URL, opts) catch { _ => fail .Upstream("embed request failed") }
+    if resp.status != 200u16 { fail .Upstream("embed status ${resp.status}") }
+    let html = resp.text() catch { _ => fail .Upstream("embed response failed") }
+    let tok = match extract_embed_token(html) {
+        .Some(t) => t,
+        .None => fail .Upstream("embed token missing"),
+    }
+    std.sync.Shared.with_mutex<Vec<str>, ()>(cache, |mut tokens: Vec<str>| {
+        tokens.clear()
+        tokens.push(tok.clone())
+    })
+    tok
+}
+
+fn gql_post(cache: std.sync.Shared<std.sync.Mutex<Vec<str>>>, body: str) -> http.ClientResponse needs { http.Client } fails { UpstreamError } {
+    let tok = token_for(cache)?
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("User-Agent", USER_AGENT.clone()))
+    headers.push(("Content-Type", "application/json".clone()))
+    headers.push(("Accept", "application/json".clone()))
+    headers.push(("app-platform", "WebPlayer".clone()))
+    headers.push(("Authorization", "Bearer ${tok}"))
+    let opts = http.RequestOptions {
+        headers,
+        timeout: .Some(http.ClientTimeout { connect_ms: 10_000, headers_ms: 15_000, total_ms: 25_000, idle_ms: 15_000 }),
+        max_response_bytes: .Some(4_000_000u64),
+    }
+    http.Client.post(PATHFINDER_URL, http.ClientBody.Json { data: body.clone() }, opts) catch { _ => fail .Upstream("pathfinder request failed") }
+}
+
+fn gql(cache: std.sync.Shared<std.sync.Mutex<Vec<str>>>, body: str) -> http.ClientResponse needs { http.Client } fails { UpstreamError } {
+    let resp = gql_post(cache, body.clone())?
+    if resp.status == 401u16 {
+        clear_token(cache)
+        return gql_post(cache, body)?
+    }
+    resp
+}
+
+fn fetch_overview(cache: std.sync.Shared<std.sync.Mutex<Vec<str>>>, artist_id: str) -> Artist needs { http.Client } fails { UpstreamError } {
+    let body = overview_body(artist_id)
+    let resp = gql(cache, body)?
+    if resp.status != 200u16 { fail .Upstream("overview status ${resp.status}") }
+    let text = resp.text() catch { _ => fail .Upstream("overview response failed") }
+    parse_overview(text, artist_id)?
+}
+
+fn search_artist(cache: std.sync.Shared<std.sync.Mutex<Vec<str>>>, term: str) -> str needs { http.Client } fails { UpstreamError } {
+    let body = search_body(term)
+    let resp = gql(cache, body)?
+    if resp.status != 200u16 { fail .Upstream("search status ${resp.status}") }
+    let text = resp.text() catch { _ => fail .Upstream("search response failed") }
+    parse_search_artist_id(text)?
+}
+
+pub fn select_media(move artist: Artist, kind: ImageType) -> ExtractMedia fails { UpstreamError } {
+    let Artist { id, name, followers, monthly_listeners, avatar, banner } = artist
+    let raw = match kind {
+        .Mobile => avatar,
+        .Desktop => banner,
+    }
+    let images = normalize_sources(raw)
+    if images.len() == 0u64 { fail .NotFound }
+    ExtractMedia {
+        artist_id: id,
+        artist_name: name,
+        followers,
+        monthly_listeners,
+        images,
+    }
+}
+
+/// Resolve input to an artist and pick the image list for `kind`.
+pub fn extract_media(cache: std.sync.Shared<std.sync.Mutex<Vec<str>>>, raw_input: str, kind: ImageType) -> ExtractMedia needs { http.Client } fails { UpstreamError } {
+    let artist = match classify_input(raw_input) {
+        .ArtistId(id) => fetch_overview(cache, id)?,
+        .Search(term) => {
+            let id = search_artist(cache, term)?
+            fetch_overview(cache, id)?
+        }
+        .Invalid(msg) => fail .BadInput(msg),
+    }
+    select_media(move artist, kind)?
+}
+
+/// Relative download URL served by `/api/download` with every query value percent-encoded.
+pub fn download_url(image_url: str, artist_name: str, kind: ImageType, width: u64, height: u64) -> str {
+    let out = "/api/download?url=".clone()
+    std.enc.push_percent(mut out, image_url, std.enc.PercentSet.Query)
+    out.push("&name=")
+    std.enc.push_percent(mut out, artist_name, std.enc.PercentSet.Query)
+    out.push("&type=")
+    out.push(image_type_text(kind))
+    out.push("&w=${width}&h=${height}")
+    out
+}

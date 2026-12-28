@@ -1,0 +1,91 @@
+/// In-memory fixed-window rate limiter for the public API: per-client-key and global limits.
+/// Time is injected (`now_ms`) so callers use `std.perf.now_ns() / 1_000_000` and tests stay
+/// deterministic.
+namespace pocapay_spotify.ratelimit
+
+pub const MAX_ENTRIES: u64 = 4096u64
+pub const WINDOW_MS: u64 = 60_000u64
+
+@derive(Copy, Eq)
+pub struct Entry {
+    pub start_ms: u64
+    pub count: u64
+}
+
+pub struct FixedWindow {
+    pub per_ip_limit: u64 = 30u64
+    pub global_limit: u64 = 180u64
+    pub window_ms: u64 = WINDOW_MS
+    pub entries: Map<str, Entry> = Map.new<str, Entry>()
+    pub global_start_ms: u64 = 0u64
+    pub global_count: u64 = 0u64
+}
+
+pub enum RateDecision {
+    Allowed,
+    Limited { retry_after_s: u64 },
+}
+
+fn expired(start_ms: u64, now_ms: u64, window_ms: u64) -> bool {
+    now_ms < start_ms || now_ms - start_ms >= window_ms
+}
+
+fn retry_after_ms(start_ms: u64, now_ms: u64, window_ms: u64) -> u64 {
+    let elapsed = now_ms - start_ms
+    if elapsed >= window_ms { return 1u64 }
+    let remaining = window_ms - elapsed
+    let secs = (remaining + 999u64) / 1000u64
+    if secs < 1u64 { 1u64 } else { secs }
+}
+
+pub fn FixedWindow.new() -> FixedWindow {
+    FixedWindow {}
+}
+
+fn prune_if_full(mut r: FixedWindow, key: str, now_ms: u64) {
+    if r.entries.len() < MAX_ENTRIES || r.entries.lookup(key).is_some() { return }
+    let keys = Vec.new<str>()
+    let view = r.entries.keys_view()
+    for i in 0..view.len() {
+        keys.push(view[i].clone())
+    }
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        if r.entries.lookup(k) is .Some(e) && expired(e.start_ms, now_ms, r.window_ms) {
+            r.entries.remove(keys[i].clone())
+        }
+    }
+    if r.entries.len() >= MAX_ENTRIES {
+        r.entries.clear()
+    }
+}
+
+/// Consume one request for `key` at `now_ms`. The global window counts only requests that pass
+/// the per-key check.
+pub fn allow(mut r: FixedWindow, key: str, now_ms: u64) -> RateDecision {
+    let entry = match r.entries.lookup(key) {
+        .Some(e) => Entry { start_ms: e.start_ms, count: e.count },
+        .None => Entry { start_ms: now_ms, count: 0u64 },
+    }
+    let current = if expired(entry.start_ms, now_ms, r.window_ms) {
+        Entry { start_ms: now_ms, count: 0u64 }
+    } else {
+        entry
+    }
+    if current.count >= r.per_ip_limit {
+        return .Limited { retry_after_s: retry_after_ms(current.start_ms, now_ms, r.window_ms) }
+    }
+
+    if expired(r.global_start_ms, now_ms, r.window_ms) {
+        r.global_start_ms = now_ms
+        r.global_count = 0u64
+    }
+    if r.global_count >= r.global_limit {
+        return .Limited { retry_after_s: retry_after_ms(r.global_start_ms, now_ms, r.window_ms) }
+    }
+
+    prune_if_full(mut r, key, now_ms)
+    r.entries.insert(key.clone(), Entry { start_ms: current.start_ms, count: current.count + 1u64 })
+    r.global_count += 1u64
+    .Allowed
+}
