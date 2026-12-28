@@ -68,7 +68,7 @@ fn post_extract(body: str) -> http.Response needs { http.App } {
 
 test "mobile and desktop extraction return the public JSON contract" {
     let config = stub_config(200u16, COMBO_JSON, 200u16, "image/jpeg", "img")
-    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs, std.sys.Stdio.Null } {
         let res = post_extract("{\"spotifyUrl\":\"https://open.spotify.com/artist/3Nrfpe0tUJi4K4DXYWgMUX\",\"imageType\":\"mobile\"}")
         assert res.status == 200u16
         let doc = parsed_body(res)
@@ -90,7 +90,7 @@ test "mobile and desktop extraction return the public JSON contract" {
 
 test "search by name resolves through search then overview" {
     let config = stub_config(200u16, COMBO_JSON, 200u16, "image/jpeg", "img")
-    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs, std.sys.Stdio.Null } {
         let res = post_extract("{\"spotifyUrl\":\"BTS\",\"imageType\":\"mobile\"}")
         assert res.status == 200u16
         assert as_str_or(get(parsed_body(res), "artistName"), "") == "BTS"
@@ -99,7 +99,7 @@ test "search by name resolves through search then overview" {
 
 test "validation, method and missing artist are mapped to status codes" {
     let config = stub_config(200u16, "{\"data\":{}}", 502u16, "text/html", "bad")
-    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs, std.sys.Stdio.Null } {
         assert post_extract("{").status == 400u16
         assert post_extract("{\"spotifyUrl\":\"\",\"imageType\":\"mobile\"}").status == 400u16
         assert post_extract("{\"spotifyUrl\":\"https://open.spotify.com/artist/3Nrfpe0tUJi4K4DXYWgMUX\",\"imageType\":\"video\"}").status == 400u16
@@ -113,7 +113,7 @@ test "validation, method and missing artist are mapped to status codes" {
 
 test "upstream failure returns 502 without leaking details" {
     let config = stub_config(500u16, "{\"error\":\"upstream detail\"}", 200u16, "image/jpeg", "img")
-    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs, std.sys.Stdio.Null } {
         let res = post_extract("{\"spotifyUrl\":\"https://open.spotify.com/artist/3Nrfpe0tUJi4K4DXYWgMUX\",\"imageType\":\"mobile\"}")
         assert res.status == 502u16
         let doc = parsed_body(res)
@@ -123,7 +123,7 @@ test "upstream failure returns 502 without leaking details" {
 
 test "healthz and download proxy validate allowlists and headers" {
     let config = stub_config(200u16, COMBO_JSON, 200u16, "image/jpeg", "abc")
-    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs, std.sys.Stdio.Null } {
         let health = http.call(http.Method.Get, "/healthz")
         assert health.status == 200u16
         assert body_text(health) == "ok\n"
@@ -143,7 +143,7 @@ test "healthz and download proxy validate allowlists and headers" {
 
 test "non-image upstream is refused by the download proxy" {
     let config = stub_config(200u16, COMBO_JSON, 200u16, "text/html", "<html>")
-    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs, std.sys.Stdio.Null } {
         let res = http.call(http.Method.Get, "/api/download?url=https://i.scdn.co/image/avatar640&name=BTS&type=mobile&w=640&h=640")
         assert res.status == 502u16
     }
@@ -151,7 +151,7 @@ test "non-image upstream is refused by the download proxy" {
 
 test "31st request in the same window is rate limited with Retry-After" {
     let config = stub_config(200u16, COMBO_JSON, 200u16, "image/jpeg", "img")
-    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs } {
+    provide { pocapay_spotify.api.App.Live(pocapay_spotify.api.AppConfig { public_dir: "/public".clone() }), http.Client.Stub(move config), std.sys.MemFs, std.sys.Stdio.Null } {
         let body = "{\"spotifyUrl\":\"https://open.spotify.com/artist/3Nrfpe0tUJi4K4DXYWgMUX\",\"imageType\":\"mobile\"}"
         for i in 0..30u64 {
             let r = post_extract(body)

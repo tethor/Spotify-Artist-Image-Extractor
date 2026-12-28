@@ -309,7 +309,7 @@ struct ArtistUnion {
 
 @derive(std.Json)
 struct OverviewProfile {
-    name: str = ""
+    name: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -326,8 +326,8 @@ struct AvatarImage {
 @derive(std.Json)
 struct AvatarSource {
     url: str = ""
-    width: u64 = 0
-    height: u64 = 0
+    width: Option<u64> = .None
+    height: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -344,15 +344,15 @@ struct HeaderImageData {
 @std.Json(rename_all: "camelCase")
 struct BannerSource {
     url: str = ""
-    max_width: u64 = 0
-    max_height: u64 = 0
+    max_width: Option<u64> = .None
+    max_height: Option<u64> = .None
 }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 struct Stats {
-    followers: u64 = 0
-    monthly_listeners: u64 = 0
+    followers: Option<u64> = .None
+    monthly_listeners: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -431,11 +431,12 @@ pub fn normalize_sources(sources: Vec<ImageSource>) -> Vec<ImageSource> {
 }
 
 pub fn parse_overview(json: str, fallback_id: str) -> Artist fails { UpstreamError } {
-    let resp = std.json.decode<OverviewResponse>(json) catch { _ => fail .Upstream("invalid overview json") }
+    let resp = std.json.decode<OverviewResponse>(json) catch { e => fail .Upstream("invalid overview json: ${std.json.Bad.format(e)}") }
     let data = match resp.data { .Some(d) => d, .None => fail .NotFound }
     let au = match data.artist_union { .Some(a) => a, .None => fail .NotFound }
     let profile = match au.profile { .Some(p) => p, .None => fail .NotFound }
-    let name = std.text.trim(profile.name).clone()
+    let raw_name = match profile.name { .Some(n) => n, .None => fail .NotFound }
+    let name = std.text.trim(raw_name).clone()
     if name.len() == 0u64 { fail .NotFound }
     let id = fallback_id.clone()
     if au.id is .Some(raw_id) {
@@ -444,20 +445,20 @@ pub fn parse_overview(json: str, fallback_id: str) -> Artist fails { UpstreamErr
     } else if au.uri is .Some(uri) {
         if artist_id_from_uri(uri) is .Some(cleaned) { id = cleaned }
     }
-    let followers = if au.stats is .Some(st) { st.followers } else { 0u64 }
-    let monthly = if au.stats is .Some(st) { st.monthly_listeners } else { 0u64 }
+    let followers = if au.stats is .Some(st) { st.followers ?? 0u64 } else { 0u64 }
+    let monthly = if au.stats is .Some(st) { st.monthly_listeners ?? 0u64 } else { 0u64 }
     let avatar = Vec.new<ImageSource>()
     if au.visuals is .Some(vi) && vi.avatar_image is .Some(ai) {
         for i in 0..ai.sources.len() {
             let s = ai.sources[i]
-            avatar.push(ImageSource { url: s.url.clone(), width: s.width, height: s.height })
+            avatar.push(ImageSource { url: s.url.clone(), width: s.width ?? 0u64, height: s.height ?? 0u64 })
         }
     }
     let banner = Vec.new<ImageSource>()
     if au.header_image is .Some(hi) && hi.data is .Some(hd) {
         for i in 0..hd.sources.len() {
             let s = hd.sources[i]
-            banner.push(ImageSource { url: s.url.clone(), width: s.max_width, height: s.max_height })
+            banner.push(ImageSource { url: s.url.clone(), width: s.max_width ?? 0u64, height: s.max_height ?? 0u64 })
         }
     }
     Artist {

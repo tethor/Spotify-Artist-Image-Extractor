@@ -147,7 +147,7 @@ fn download_filename(name: str, kind: str, width: u64, height: u64, ext: str) ->
     "${base}_${width}x${height}_${suffix}.${ext}"
 }
 
-fn handle_extract(mut req: http.Request, cache: std.sync.Shared<std.sync.Mutex<Vec<str>>>, limiter: std.sync.Shared<std.sync.Mutex<pocapay_spotify.ratelimit.FixedWindow>>) -> http.Response needs { http.Client } {
+fn handle_extract(mut req: http.Request, cache: std.sync.Shared<std.sync.Mutex<Vec<str>>>, limiter: std.sync.Shared<std.sync.Mutex<pocapay_spotify.ratelimit.FixedWindow>>) -> http.Response needs { http.Client, std.sys.Stdio } {
     let decision = check_rate(limiter, client_key(req))
     match decision {
         .Allowed => (),
@@ -169,7 +169,10 @@ fn handle_extract(mut req: http.Request, cache: std.sync.Shared<std.sync.Mutex<V
         .Err(e) => match e {
             .NotFound => return error_json(404, "No image found for this artist"),
             .BadInput(msg) => return error_json(400, msg),
-            .Upstream(_) => return error_json(502, "Failed to extract artist image"),
+            .Upstream(msg) => {
+                std.sys.Stdio.eprintln("extract upstream error: ${msg}")
+                return error_json(502, "Failed to extract artist image")
+            }
         },
     }
     if media.images.len() == 0u64 { return error_json(404, "No image found for this artist") }
@@ -248,7 +251,7 @@ fn handle_static(mut req: http.Request, cfg: AppConfig) -> http.Response needs {
     http.serve_file(root, raw, req, http.FileOptions { cache_control: .Some("public, max-age=300") })
 }
 
-pub layer App.Live(move cfg: AppConfig): http.App needs { http.Client, std.sys.Fs } {
+pub layer App.Live(move cfg: AppConfig): http.App needs { http.Client, std.sys.Fs, std.sys.Stdio } {
     let token_cache: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
     let limiter: std.sync.Shared<std.sync.Mutex<pocapay_spotify.ratelimit.FixedWindow>> = std.sync.Shared.new_mutex<pocapay_spotify.ratelimit.FixedWindow>(pocapay_spotify.ratelimit.FixedWindow.new())
 
